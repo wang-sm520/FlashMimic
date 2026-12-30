@@ -51,9 +51,13 @@ FSM:
     ort_graph_opt_all: true
     ort_intra_op_threads: 2
     cpu_affinity_cores: [4, 5]
-    kd_scale_parallel_roll: 1.70
+    kd_scale_parallel_roll: 1.0   # 1.0 matches training PD; optional hardware-damping override (e.g. 1.70) also syncs core tau_est/torque guard
     kd_scale_parallel_pitch: 1.0
     action_ema_alpha: 1.0
+    # Optional segmented tilt allowance for aerial flips (disabled by default):
+    # flip_window_start: 105
+    # flip_window_end: 175
+    # flip_bad_orientation_limit_rad: 100.0
     finish_state: Velocity
     log_output_dir: /dev/shm/flashmimic
 
@@ -70,7 +74,7 @@ FSM:
     ort_graph_opt_all: true
     ort_intra_op_threads: 2
     cpu_affinity_cores: [4, 5]
-    kd_scale_parallel_roll: 1.70
+    kd_scale_parallel_roll: 1.0
     kd_scale_parallel_pitch: 1.0
     action_ema_alpha: 1.0
     finish_state: Velocity
@@ -89,7 +93,7 @@ FSM:
     ort_graph_opt_all: true
     ort_intra_op_threads: 2
     cpu_affinity_cores: [4, 5]
-    kd_scale_parallel_roll: 1.70
+    kd_scale_parallel_roll: 1.0
     kd_scale_parallel_pitch: 1.0
     action_ema_alpha: 1.0
     finish_state: Velocity

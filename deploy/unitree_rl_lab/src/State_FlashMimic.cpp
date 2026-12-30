@@ -10,6 +10,7 @@
 #include <iomanip>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_map>
 
 #ifdef __linux__
 #include <pthread.h>
@@ -106,6 +107,34 @@ std::string format_cores(const std::vector<int>& cores)
     return oss.str();
 }
 
+// Process-wide singleton Ort::Env + Ort::Session cache keyed by canonical model path & ORT options.
+// Collapses N FSM states sharing the same policy ONNX into 1 Ort::Env and 1 Ort::Session,
+// preventing duplicate intra-op worker pools and core contention on Jetson Orin.
+Ort::Env& shared_ort_env()
+{
+    static Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "flashmimic_policy");
+    return env;
+}
+
+struct SharedOrtSessionEntry
+{
+    std::shared_ptr<Ort::Session> session;
+    std::string input_name;
+    std::string output_name;
+};
+
+std::mutex& shared_ort_cache_mutex()
+{
+    static std::mutex mtx;
+    return mtx;
+}
+
+std::unordered_map<std::string, SharedOrtSessionEntry>& shared_ort_cache()
+{
+    static std::unordered_map<std::string, SharedOrtSessionEntry> cache;
+    return cache;
+}
+
 }  // namespace
 
 State_FlashMimic::State_FlashMimic(int state_mode, std::string state_string)
@@ -164,6 +193,20 @@ State_FlashMimic::State_FlashMimic(int state_mode, std::string state_string)
         settle_duration_s_ = 1.5f;
     }
 
+    if (cfg["flip_window_start"]) {
+        flip_window_start_ = cfg["flip_window_start"].as<int>();
+    }
+    if (cfg["flip_window_end"]) {
+        flip_window_end_ = cfg["flip_window_end"].as<int>();
+    }
+    if (cfg["flip_bad_orientation_limit_rad"]) {
+        flip_bad_orientation_limit_rad_ =
+            yaml_to_finite_float(cfg["flip_bad_orientation_limit_rad"], "flip_bad_orientation_limit_rad");
+        if (flip_bad_orientation_limit_rad_ <= 0.0f) {
+            throw std::runtime_error("State_FlashMimic 'flip_bad_orientation_limit_rad' must be > 0");
+        }
+    }
+
     if (cfg["ort_intra_op_threads"]) {
         ort_intra_op_threads_ = std::clamp(cfg["ort_intra_op_threads"].as<int>(), 1, 4);
     }
@@ -203,7 +246,6 @@ State_FlashMimic::State_FlashMimic(int state_mode, std::string state_string)
 
     // Build commanded motor kd array: adjust ONLY the 6 parallel 2-DoF joints
     // (L/R ankle pitch/roll and waist pitch/roll); leave hip/knee/arm/wrist untouched.
-    // Keep decoder_params_.kd_sdk nominal so torque estimates reflect true physical damping.
     cmd_kd_sdk_ = decoder_params_.kd_sdk;
     for (size_t j : flashmimic::kParallelRollJointsSdk) {
         cmd_kd_sdk_[j] = decoder_params_.kd_sdk[j] * kd_scale_parallel_roll_;
@@ -211,6 +253,9 @@ State_FlashMimic::State_FlashMimic(int state_mode, std::string state_string)
     for (size_t j : flashmimic::kParallelPitchJointsSdk) {
         cmd_kd_sdk_[j] = decoder_params_.kd_sdk[j] * kd_scale_parallel_pitch_;
     }
+    // Keep controller core kd_sdk strictly aligned with commanded motor kd so
+    // telemetry tau_est and torque guard always match actual motor damping.
+    decoder_params_.kd_sdk = cmd_kd_sdk_;
 
     if (cfg["log_output_dir"]) {
         log_output_dir_ = cfg["log_output_dir"].as<std::string>();
@@ -228,14 +273,14 @@ State_FlashMimic::State_FlashMimic(int state_mode, std::string state_string)
     spdlog::info(
         "[State_FlashMimic:{}] Loaded {} ({} frames @ {:.1f} Hz, {:.2f}s) | "
         "lead_in={:.2f}s, cl_preroll={:.2f}s, settle={:.2f}s | "
-        "ort={} t={} cores={} | kd_pr=(r:{:.2f}x[{:.3f}], p:{:.2f}x[{:.3f}]) | ema={:.2f}",
+        "ort={} t={} cores={} | kd_pr=(r:{:.2f}x[{:.3f}], p:{:.2f}x[{:.3f}]) | ema={:.2f} | flip=[{},{}]",
         state_name_, motion_bin.filename().string(),
         motion_pack_.num_frames(), motion_pack_.fps(), motion_pack_.duration_s(),
         lead_in_duration_s_, closed_loop_lead_in_s_, settle_duration_s_,
         ort_graph_opt_all_ ? "ALL" : "EXT", ort_intra_op_threads_, format_cores(cpu_affinity_cores_),
         kd_scale_parallel_roll_, cmd_kd_sdk_[13],
         kd_scale_parallel_pitch_, cmd_kd_sdk_[14],
-        action_ema_alpha_);
+        action_ema_alpha_, flip_window_start_, flip_window_end_);
 
     // Automatic transition back to Velocity / FixStand upon clean clip completion.
     const std::string finish_state =
@@ -303,11 +348,16 @@ void State_FlashMimic::load_decoder_params_from_yaml(const YAML::Node& deploy_cf
         }
     }
 
-    if (deploy_cfg["observations"] && deploy_cfg["observations"]["flashmimic_supermimic_goal"] &&
-        deploy_cfg["observations"]["flashmimic_supermimic_goal"]["params"] &&
-        deploy_cfg["observations"]["flashmimic_supermimic_goal"]["params"]["future_frame_offsets"]) {
-        const YAML::Node offsets_node =
-            deploy_cfg["observations"]["flashmimic_supermimic_goal"]["params"]["future_frame_offsets"];
+    YAML::Node goal_obs_node;
+    if (deploy_cfg["observations"]) {
+        if (deploy_cfg["observations"]["flashmimic_supermimic_goal"]) {
+            goal_obs_node = deploy_cfg["observations"]["flashmimic_supermimic_goal"];
+        } else if (deploy_cfg["observations"]["flashbfm_supermimic_goal"]) {
+            goal_obs_node = deploy_cfg["observations"]["flashbfm_supermimic_goal"];
+        }
+    }
+    if (goal_obs_node && goal_obs_node["params"] && goal_obs_node["params"]["future_frame_offsets"]) {
+        const YAML::Node offsets_node = goal_obs_node["params"]["future_frame_offsets"];
         if (!offsets_node.IsSequence() || offsets_node.size() != decoder_params_.future_frame_offsets.size()) {
             throw std::runtime_error(
                 "State_FlashMimic deploy.yaml 'future_frame_offsets' must be a sequence of 10 integers");
@@ -322,7 +372,14 @@ void State_FlashMimic::load_decoder_params_from_yaml(const YAML::Node& deploy_cf
         }
     }
 
-    if (const YAML::Node dec = deploy_cfg["flashmimic_decoder"]) {
+    const YAML::Node dec = deploy_cfg["flashmimic_decoder"]
+                               ? deploy_cfg["flashmimic_decoder"]
+                               : deploy_cfg["flashbfm_decoder"];
+    if (!dec) {
+        throw std::runtime_error(
+            "State_FlashMimic deploy.yaml missing required 'flashmimic_decoder' / 'flashbfm_decoder' section");
+    }
+    {
         if (dec["normalized_action_mode"]) {
             decoder_params_.reference_residual_mode =
                 (dec["normalized_action_mode"].as<std::string>() == "reference_residual");
@@ -444,13 +501,36 @@ void State_FlashMimic::load_decoder_params_from_yaml(const YAML::Node& deploy_cf
 
 void State_FlashMimic::init_onnx_session(const std::filesystem::path& onnx_path)
 {
-    ort_opts_.SetIntraOpNumThreads(ort_intra_op_threads_);
-    ort_opts_.SetInterOpNumThreads(1);
-    ort_opts_.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
-    ort_opts_.SetGraphOptimizationLevel(
+    std::error_code ec;
+    const auto canon_path = std::filesystem::weakly_canonical(onnx_path, ec);
+    const std::string path_key = ec ? onnx_path.string() : canon_path.string();
+    const std::string cache_key =
+        path_key + "|t=" + std::to_string(ort_intra_op_threads_) +
+        "|opt=" + (ort_graph_opt_all_ ? "1" : "0") +
+        "|cores=" + format_cores(cpu_affinity_cores_);
+
+    {
+        std::lock_guard<std::mutex> lk(shared_ort_cache_mutex());
+        auto& cache = shared_ort_cache();
+        const auto it = cache.find(cache_key);
+        if (it != cache.end()) {
+            ort_session_ = it->second.session;
+            input_name_ = it->second.input_name;
+            output_name_ = it->second.output_name;
+            spdlog::info("[State_FlashMimic:{}] Reusing cached ORT session ({})",
+                         state_name_, onnx_path.filename().string());
+            return;
+        }
+    }
+
+    Ort::SessionOptions ort_opts;
+    ort_opts.SetIntraOpNumThreads(ort_intra_op_threads_);
+    ort_opts.SetInterOpNumThreads(1);
+    ort_opts.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
+    ort_opts.SetGraphOptimizationLevel(
         ort_graph_opt_all_ ? GraphOptimizationLevel::ORT_ENABLE_ALL
                            : GraphOptimizationLevel::ORT_ENABLE_EXTENDED);
-    ort_opts_.AddConfigEntry("session.intra_op.allow_spinning", "1");
+    ort_opts.AddConfigEntry("session.intra_op.allow_spinning", "1");
 
     // Temporarily pin the calling thread during Session creation so ORT intra-op workers
     // inherit the requested dedicated CPU cores, then restore the caller's original affinity.
@@ -463,8 +543,9 @@ void State_FlashMimic::init_onnx_session(const std::filesystem::path& onnx_path)
         (void)set_current_thread_affinity(cpu_affinity_cores_);
     }
 #endif
+    std::shared_ptr<Ort::Session> new_session;
     try {
-        ort_session_ = std::make_unique<Ort::Session>(ort_env_, onnx_path.c_str(), ort_opts_);
+        new_session = std::make_shared<Ort::Session>(shared_ort_env(), onnx_path.c_str(), ort_opts);
     } catch (...) {
 #ifdef __linux__
         if (saved_orig) {
@@ -479,16 +560,16 @@ void State_FlashMimic::init_onnx_session(const std::filesystem::path& onnx_path)
     }
 #endif
 
-    if (ort_session_->GetInputCount() != 1 || ort_session_->GetOutputCount() < 1) {
+    if (new_session->GetInputCount() != 1 || new_session->GetOutputCount() < 1) {
         throw std::runtime_error("State_FlashMimic policy.onnx must have 1 input and >=1 output");
     }
 
     Ort::AllocatorWithDefaultOptions alloc;
-    input_name_ = ort_session_->GetInputNameAllocated(0, alloc).get();
-    output_name_ = ort_session_->GetOutputNameAllocated(0, alloc).get();
+    const std::string in_name = new_session->GetInputNameAllocated(0, alloc).get();
+    const std::string out_name = new_session->GetOutputNameAllocated(0, alloc).get();
 
-    const auto in_shape = ort_session_->GetInputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape();
-    const auto out_shape = ort_session_->GetOutputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape();
+    const auto in_shape = new_session->GetInputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape();
+    const auto out_shape = new_session->GetOutputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape();
     if (in_shape.size() != 2 || in_shape[0] != 1 || in_shape[1] != static_cast<int64_t>(flashmimic::kActorObsDim)) {
         throw std::runtime_error("State_FlashMimic policy.onnx input shape must be static [1, 1749]");
     }
@@ -496,12 +577,26 @@ void State_FlashMimic::init_onnx_session(const std::filesystem::path& onnx_path)
         throw std::runtime_error("State_FlashMimic policy.onnx output shape must be static [1, 29]");
     }
 
-    // Warm up ONNX Runtime in constructor to eliminate first-step JIT latency spike on robot.
+    ort_session_ = new_session;
+    input_name_ = in_name;
+    output_name_ = out_name;
+
+    // Warm up ONNX Runtime once per unique session to eliminate first-step JIT latency spike.
     std::array<float, flashmimic::kActorObsDim> dummy_obs{};
     float warmup_ms = 0.0f;
     for (int w = 0; w < 3; ++w) {
         (void)run_onnx_inference(dummy_obs, warmup_ms);
     }
+
+    size_t unique_sessions = 0;
+    {
+        std::lock_guard<std::mutex> lk(shared_ort_cache_mutex());
+        auto& cache = shared_ort_cache();
+        cache[cache_key] = SharedOrtSessionEntry{ort_session_, input_name_, output_name_};
+        unique_sessions = cache.size();
+    }
+    spdlog::info("[State_FlashMimic:{}] Created shared ORT session #{} ({}, warmup={:.2f} ms)",
+                 state_name_, unique_sessions, onnx_path.filename().string(), warmup_ms);
 }
 
 std::array<float, flashmimic::kNumJoints> State_FlashMimic::run_onnx_inference(
@@ -559,8 +654,10 @@ void State_FlashMimic::enter()
         target_q_sdk_ = init_safe.joint_pos_target_sdk;
     }
 
-    // Program PD gains in SDK order (0..28), applying parallel 2-DoF kd compensation if configured.
+    // Explicitly set parallel-ankle PR mode and motor enable mode along with SDK PD gains.
+    lowcmd->msg_.mode_pr() = 0;
     for (size_t j = 0; j < flashmimic::kNumJoints; ++j) {
+        lowcmd->msg_.motor_cmd()[j].mode() = 1;
         lowcmd->msg_.motor_cmd()[j].q() = init_safe.joint_pos_target_sdk[j];
         lowcmd->msg_.motor_cmd()[j].kp() = decoder_params_.kp_sdk[j];
         lowcmd->msg_.motor_cmd()[j].kd() = cmd_kd_sdk_[j];
@@ -609,7 +706,9 @@ void State_FlashMimic::enter()
         return;
     }
     telemetry_.reserve(
-        static_cast<size_t>(motion_pack_.num_frames()) + static_cast<size_t>(settle_steps) + 64);
+        static_cast<size_t>(cl_preroll_steps) +
+        static_cast<size_t>(motion_pack_.num_frames()) +
+        static_cast<size_t>(settle_steps) + 64u);
 
     policy_thread_running_.store(true, std::memory_order_release);
     policy_thread_ = std::thread(
@@ -621,6 +720,21 @@ void State_FlashMimic::enter()
             using clock = std::chrono::steady_clock;
             const auto dt = steady_dt;
             auto next_tick = clock::now() + dt;
+
+            auto advance_tick = [&]() {
+                {
+                    std::unique_lock<std::mutex> lk(wake_mtx_);
+                    wake_cv_.wait_until(lk, next_tick, [this]() {
+                        return !policy_thread_running_.load(std::memory_order_acquire);
+                    });
+                }
+                const auto now_after = clock::now();
+                next_tick += dt;
+                if (next_tick < now_after) {
+                    // Prevent burst catch-up ticks if a step ever overruns an entire 20 ms period.
+                    next_tick = now_after + dt;
+                }
+            };
 
             auto read_state = [&](std::array<float, 4>& quat_wxyz,
                                   std::array<float, 3>& gyro_b,
@@ -665,6 +779,8 @@ void State_FlashMimic::enter()
             read_state(quat_wxyz, gyro_b, q_sdk, dq_sdk);
 
             const auto frame0 = motion_pack_.frame(0);
+            constexpr float kPi = static_cast<float>(flashmimic::kPiDouble);
+            constexpr float kRadToDeg = 180.0f / kPi;
 
             // Phase A (optional): Open-loop cosine lead-in ONLY when lead_in_duration_s > 0.
             // Prefer closed_loop_lead_in_s (Phase B) on a standing floor to maintain active RL balance.
@@ -690,7 +806,8 @@ void State_FlashMimic::enter()
                     if (s > 0u) {
                         read_state(quat_wxyz, gyro_b, q_sdk, dq_sdk);
                     }
-                    if (flashmimic::tilt_rad_from_quat(quat_wxyz) > decoder_params_.bad_orientation_limit_rad) {
+                    const float lead_tilt = flashmimic::tilt_rad_from_quat(quat_wxyz);
+                    if (!std::isfinite(lead_tilt) || lead_tilt > decoder_params_.bad_orientation_limit_rad) {
                         spdlog::error(
                             "[State_FlashMimic:{}] Bad orientation detected during lead-in step {}; entering Passive.",
                             state_name_, s);
@@ -698,8 +815,7 @@ void State_FlashMimic::enter()
                         return;
                     }
                     const float u = static_cast<float>(s + 1) / static_cast<float>(lead_in_steps);
-                    const float alpha =
-                        0.5f * (1.0f - std::cos(static_cast<float>(flashmimic::kPiDouble) * u));
+                    const float alpha = 0.5f * (1.0f - std::cos(kPi * u));
                     std::array<float, flashmimic::kNumJoints> q_blend{};
                     for (size_t j = 0; j < flashmimic::kNumJoints; ++j) {
                         q_blend[j] = (1.0f - alpha) * q0_start[j] + alpha * q0_ref_sdk[j];
@@ -721,8 +837,7 @@ void State_FlashMimic::enter()
                         std::lock_guard<std::mutex> lock(cmd_mtx_);
                         target_q_sdk_ = safe.joint_pos_target_sdk;
                     }
-                    std::this_thread::sleep_until(next_tick);
-                    next_tick += dt;
+                    advance_tick();
                 }
                 if (fault_triggered_.load(std::memory_order_acquire) ||
                     !policy_thread_running_.load(std::memory_order_acquire)) {
@@ -735,8 +850,9 @@ void State_FlashMimic::enter()
             bool did_cl_preroll = false;
 
             // Phase B: Closed-loop pre-roll (recommended on standing floor).
-            // Under active 50 Hz RL balance, smoothly blends reference joints and lookahead goals
-            // from measured standing posture to clip frame 0 before clip step 0 begins.
+            // Feeds ONLY stationary upright zero-velocity root across all 10 lookahead slots while
+            // smoothly cosine-blending joints from measured stance -> frame0, records all pre-roll
+            // steps with negative timestamps [-T_pr .. -dt], and re-locks yaw at Clip Frame 0.
             if (cl_preroll_steps > 0u) {
                 std::array<float, flashmimic::kNumJoints> q_start_pol{};
                 std::array<float, flashmimic::kNumJoints> zero_dq{};
@@ -744,6 +860,7 @@ void State_FlashMimic::enter()
                 for (size_t i = 0; i < flashmimic::kNumJoints; ++i) {
                     q_start_pol[i] = q_sdk[flashmimic::kJointIdsMap[i]];
                 }
+                const float yaw_pr_start = flashmimic::quat_to_rpy_xyz(quat_wxyz)[2];
                 std::array<float, flashmimic::kNumJoints> pr_q_pol{};
                 std::array<float, flashmimic::kGoalDim> pr_goal{};
 
@@ -765,8 +882,7 @@ void State_FlashMimic::enter()
                             s, cl_preroll_steps, pr_q_pol, zero_dq, pr_goal);
                         controller_->build_observation(quat_wxyz, gyro_b, q_sdk, dq_sdk, pr_frame_s, obs);
                     }
-                    const float td = flashmimic::tilt_rad_from_quat(quat_wxyz) *
-                                     (180.0f / static_cast<float>(flashmimic::kPiDouble));
+                    const float td = flashmimic::tilt_rad_from_quat(quat_wxyz) * kRadToDeg;
                     if (td > pr_max_tilt_deg) pr_max_tilt_deg = td;
 
                     if (controller_->bad_orientation()) {
@@ -792,20 +908,41 @@ void State_FlashMimic::enter()
                         std::lock_guard<std::mutex> lock(cmd_mtx_);
                         target_q_sdk_ = decoded.joint_pos_target_sdk;
                     }
+
+                    // Record pre-roll telemetry with negative monotonic timestamps [-T_pr .. -dt].
+                    flashmimic::TelemetryRow pr_row{};
+                    pr_row.t = -static_cast<double>(cl_preroll_steps - s) * static_cast<double>(step_dt_);
+                    pr_row.q = q_sdk;
+                    pr_row.dq = dq_sdk;
+                    for (size_t j = 0; j < flashmimic::kNumJoints; ++j) {
+                        pr_row.q_ref[j] = pr_q_pol[flashmimic::kJointToPolicy[j]];
+                        pr_row.dq_ref[j] = 0.0f;
+                    }
+                    pr_row.tau_est = decoded.estimated_torque_sdk;
+                    pr_row.imu_rpy = flashmimic::quat_to_rpy_xyz(quat_wxyz);
+                    pr_row.imu_gyro = gyro_b;
+                    pr_row.action = norm_action;
+                    pr_row.infer_ms = infer_ms;
+                    pr_row.empty_intersection_clamped = decoded.empty_intersection_clamped ? 1u : 0u;
+                    telemetry_.append(pr_row);
+
                     pr_infer_sum_ms += infer_ms;
                     ++pr_done;
 
-                    std::this_thread::sleep_until(next_tick);
-                    next_tick += dt;
+                    advance_tick();
                 }
                 if (fault_triggered_.load(std::memory_order_acquire) ||
                     !policy_thread_running_.load(std::memory_order_acquire)) {
                     return;
                 }
                 did_cl_preroll = true;
+                float yaw_diff = flashmimic::quat_to_rpy_xyz(quat_wxyz)[2] - yaw_pr_start;
+                while (yaw_diff > kPi) yaw_diff -= 2.0f * kPi;
+                while (yaw_diff < -kPi) yaw_diff += 2.0f * kPi;
                 spdlog::info(
-                    "[State_FlashMimic:{}] Closed-loop pre-roll done ({} steps, max_tilt={:.1f} deg, mean_infer={:.2f} ms)",
-                    state_name_, pr_done, pr_max_tilt_deg,
+                    "[State_FlashMimic:{}] Closed-loop pre-roll done ({} steps, max_tilt={:.1f} deg, "
+                    "yaw_drift={:.2f} deg, mean_infer={:.2f} ms)",
+                    state_name_, pr_done, pr_max_tilt_deg, yaw_diff * kRadToDeg,
                     pr_done > 0u ? (pr_infer_sum_ms / static_cast<float>(pr_done)) : 0.0f);
             } else {
                 controller_->reset(quat_wxyz, gyro_b, q_sdk, dq_sdk, frame0, obs);
@@ -817,14 +954,29 @@ void State_FlashMimic::enter()
                  step_idx < motion_pack_.num_frames() && policy_thread_running_.load(std::memory_order_acquire);
                  ++step_idx) {
                 const auto ref_frame = motion_pack_.frame(step_idx);
-                if (step_idx > 0u || did_cl_preroll) {
+                if (step_idx == 0u && did_cl_preroll) {
+                    read_state(quat_wxyz, gyro_b, q_sdk, dq_sdk);
+                    // Re-lock q_align_ at Clip Frame 0 while preserving last_action & history continuity.
+                    controller_->realign_yaw(quat_wxyz, ref_frame.root_quat_ref_wxyz);
+                    controller_->build_observation(quat_wxyz, gyro_b, q_sdk, dq_sdk, ref_frame, obs);
+                } else if (step_idx > 0u) {
                     read_state(quat_wxyz, gyro_b, q_sdk, dq_sdk);
                     controller_->build_observation(quat_wxyz, gyro_b, q_sdk, dq_sdk, ref_frame, obs);
                 }
 
-                if (controller_->bad_orientation()) {
-                    spdlog::error("[State_FlashMimic:{}] Bad orientation detected at step {}; entering Passive.",
-                                  state_name_, step_idx);
+                const bool in_flip_window =
+                    (flip_window_start_ >= 0 && flip_window_end_ >= flip_window_start_ &&
+                     static_cast<int>(step_idx) >= flip_window_start_ &&
+                     static_cast<int>(step_idx) <= flip_window_end_);
+                const float cur_tilt_rad = flashmimic::tilt_rad_from_quat(quat_wxyz);
+                const bool bad_ori =
+                    in_flip_window
+                        ? (!std::isfinite(cur_tilt_rad) || cur_tilt_rad > flip_bad_orientation_limit_rad_)
+                        : controller_->bad_orientation();
+                if (bad_ori) {
+                    spdlog::error(
+                        "[State_FlashMimic:{}] Bad orientation detected at step {} (tilt={:.1f} deg, in_flip_win={}); entering Passive.",
+                        state_name_, step_idx, cur_tilt_rad * kRadToDeg, in_flip_window ? 1 : 0);
                     fault_triggered_.store(true, std::memory_order_release);
                     break;
                 }
@@ -853,7 +1005,7 @@ void State_FlashMimic::enter()
                     target_q_sdk_ = decoded.joint_pos_target_sdk;
                 }
 
-                // Record 50 Hz telemetry in pre-allocated RAM buffer (zero disk I/O in RT thread).
+                // Record 50 Hz telemetry in pre-allocated RAM buffer (Clip Frame 0 starts at t = 0.0).
                 flashmimic::TelemetryRow row{};
                 row.t = static_cast<double>(total_logged_steps) * static_cast<double>(step_dt_);
                 row.q = q_sdk;
@@ -872,8 +1024,7 @@ void State_FlashMimic::enter()
                 telemetry_.append(row);
                 ++total_logged_steps;
 
-                std::this_thread::sleep_until(next_tick);
-                next_tick += dt;
+                advance_tick();
             }
 
             // Phase D: Closed-loop upright stand-up settle to FixStand posture for smooth
@@ -940,8 +1091,7 @@ void State_FlashMimic::enter()
                     telemetry_.append(row);
                     ++total_logged_steps;
 
-                    std::this_thread::sleep_until(next_tick);
-                    next_tick += dt;
+                    advance_tick();
                 }
             }
 
@@ -964,16 +1114,32 @@ void State_FlashMimic::run()
     }
 }
 
+State_FlashMimic::~State_FlashMimic()
+{
+    {
+        std::lock_guard<std::mutex> lk(wake_mtx_);
+        policy_thread_running_.store(false, std::memory_order_release);
+    }
+    wake_cv_.notify_all();
+    if (policy_thread_.joinable()) {
+        policy_thread_.join();
+    }
+}
+
 void State_FlashMimic::exit()
 {
-    policy_thread_running_.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(wake_mtx_);
+        policy_thread_running_.store(false, std::memory_order_release);
+    }
+    wake_cv_.notify_all();
     if (policy_thread_.joinable()) {
         policy_thread_.join();
     }
 
     if (telemetry_.size() > 0) {
-        // Move telemetry into a detached background writer so CtrlFSM never stalls
-        // on CSV formatting or filesystem I/O during FlashMimic -> Velocity handover.
+        // Move telemetry into a detached background writer and atomically rename (.tmp -> .csv)
+        // so CtrlFSM never stalls AND ram_telemetry_uploader.py never reads a half-written CSV.
         auto dump = std::make_shared<flashmimic::TelemetryLogger>(std::move(telemetry_));
         const auto out_dir = log_output_dir_;
         const auto st_name = state_name_;
@@ -983,14 +1149,21 @@ void State_FlashMimic::exit()
             std::error_code ec;
             std::filesystem::create_directories(out_dir, ec);
             const auto log_path = out_dir / (st_name + "_" + make_timestamp_slug() + ".csv");
-            if (dump->flush_csv(log_path.string())) {
-                spdlog::info(
-                    "[State_FlashMimic:{}] Saved {} telemetry frames to {} "
-                    "(empty_intersection_clamped_steps={}, max_consec_empty={})",
-                    st_name, dump->size(), log_path.string(), empty_steps, max_consec);
+            const auto tmp_path = std::filesystem::path(log_path.string() + ".tmp");
+            if (dump->flush_csv(tmp_path.string())) {
+                std::filesystem::rename(tmp_path, log_path, ec);
+                if (!ec) {
+                    spdlog::info(
+                        "[State_FlashMimic:{}] Saved {} telemetry frames to {} "
+                        "(empty_intersection_clamped_steps={}, max_consec_empty={})",
+                        st_name, dump->size(), log_path.string(), empty_steps, max_consec);
+                } else {
+                    spdlog::warn("[State_FlashMimic:{}] Rename {} -> {} failed: {}",
+                                 st_name, tmp_path.string(), log_path.string(), ec.message());
+                }
             } else {
                 spdlog::warn("[State_FlashMimic:{}] Failed to write telemetry CSV to {}",
-                             st_name, log_path.string());
+                             st_name, tmp_path.string());
             }
         }).detach();
     }

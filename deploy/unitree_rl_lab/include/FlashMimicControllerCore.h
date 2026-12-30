@@ -379,8 +379,9 @@ struct DecoderParams
 // Closed-Loop Pre-Roll & Upright Stand-Up Settle Helpers
 // ---------------------------------------------------------------------------
 
-// Build a synthetic closed-loop pre-roll MotionFrameView that smoothly cosine-blends the
-// reference joints and 10-frame lookahead goals from q_start_pol to motion_pack.frame(0).
+// Build a synthetic closed-loop pre-roll MotionFrameView that feeds ONLY a stationary upright
+// zero-velocity root across all 10 future lookahead slots while smoothly cosine-blending joints
+// from q_start_pol to motion_pack.frame(0) (never leaking dynamic clip lookahead into pre-roll).
 inline MotionFrameView fill_closed_loop_preroll_frame(
     const MotionPack& pack,
     const std::array<int, 10>& future_frame_offsets,
@@ -391,6 +392,7 @@ inline MotionFrameView fill_closed_loop_preroll_frame(
     const std::array<float, kNumJoints>& zero_dq_pol,
     std::array<float, kGoalDim>& out_goal)
 {
+    static constexpr std::array<float, 4> kUprightRefQuat = {1.0f, 0.0f, 0.0f, 0.0f};
     const auto frame0 = pack.frame(0);
     const float pi_f = static_cast<float>(kPiDouble);
     const float u = static_cast<float>(step_idx + 1u) / static_cast<float>(preroll_steps);
@@ -401,31 +403,20 @@ inline MotionFrameView fill_closed_loop_preroll_frame(
     out_goal.fill(0.0f);
     for (size_t fi = 0; fi < 10; ++fi) {
         const size_t base = fi * 73;
+        out_goal[base + 3] = 1.0f;  // upright static rot6 R00
+        out_goal[base + 6] = 1.0f;  // upright static rot6 R11
         const uint32_t off = static_cast<uint32_t>(future_frame_offsets[fi]);
+        float wf = 1.0f;
         if (step_idx + off < preroll_steps) {
-            out_goal[base + 3] = 1.0f;  // upright rot6 R00
-            out_goal[base + 6] = 1.0f;  // upright rot6 R11
             const float uf = static_cast<float>(step_idx + off + 1u) / static_cast<float>(preroll_steps);
-            const float wf = 0.5f * (1.0f - std::cos(pi_f * uf));
-            for (size_t i = 0; i < kNumJoints; ++i) {
-                out_goal[base + 15 + i] = (1.0f - wf) * q_start_pol[i] + wf * frame0.q_ref_policy[i];
-            }
-        } else {
-            const uint32_t idx_f = std::min<uint32_t>(
-                step_idx + off - preroll_steps,
-                pack.num_frames() - 1u);
-            const auto future_frame = pack.frame(idx_f);
-            for (size_t k = 0; k < 73; ++k) {
-                out_goal[base + k] = frame0.goal_vec[base + k];
-            }
-            for (size_t i = 0; i < kNumJoints; ++i) {
-                out_goal[base + 15 + i] = future_frame.q_ref_policy[i];
-                out_goal[base + 44 + i] = future_frame.dq_ref_policy[i] * 0.1f;
-            }
+            wf = 0.5f * (1.0f - std::cos(pi_f * uf));
+        }
+        for (size_t i = 0; i < kNumJoints; ++i) {
+            out_goal[base + 15 + i] = (1.0f - wf) * q_start_pol[i] + wf * frame0.q_ref_policy[i];
         }
     }
     return MotionFrameView{
-        out_q_pol.data(), zero_dq_pol.data(), frame0.root_quat_ref_wxyz, out_goal.data()};
+        out_q_pol.data(), zero_dq_pol.data(), kUprightRefQuat.data(), out_goal.data()};
 }
 
 // Build a stationary upright FixStand goal vector (all 10 lookahead slots upright at target pose)
@@ -540,6 +531,25 @@ public:
         initialized_ = true;
 
         assemble_obs(ref_frame, out_obs);
+    }
+
+    // Re-lock yaw alignment at clip frame 0 after closed-loop pre-roll WITHOUT clearing
+    // last_physical_action_policy_ or observation histories (avoids a single-step action jump).
+    void realign_yaw(
+        const std::array<float, 4>& pelvis_quat_wxyz,
+        const float* ref_root_quat_wxyz)
+    {
+        std::array<float, 4> ref_q{
+            ref_root_quat_wxyz[0],
+            ref_root_quat_wxyz[1],
+            ref_root_quat_wxyz[2],
+            ref_root_quat_wxyz[3],
+        };
+        if (params_.enable_yaw_alignment) {
+            q_align_ = compute_yaw_alignment_quat(pelvis_quat_wxyz, ref_q);
+        } else {
+            q_align_ = {1.0f, 0.0f, 0.0f, 0.0f};
+        }
     }
 
     void build_observation(

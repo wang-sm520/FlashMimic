@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <array>
+#include <condition_variable>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -21,6 +22,7 @@ class State_FlashMimic final : public FSMState
 {
 public:
     State_FlashMimic(int state_mode, std::string state_string);
+    ~State_FlashMimic();
 
     void enter() override;
     void run() override;
@@ -39,9 +41,15 @@ private:
     float lead_in_duration_s_ = 0.0f;
     float closed_loop_lead_in_s_ = 0.5f;
     float settle_duration_s_ = 1.5f;
+
+    // Optional segmented tilt allowance for aerial flips (disabled when flip_window_start_ < 0).
+    int flip_window_start_ = -1;
+    int flip_window_end_ = -1;
+    float flip_bad_orientation_limit_rad_ = 100.0f;
+
     int ort_intra_op_threads_ = 2;
     bool ort_graph_opt_all_ = true;
-    std::vector<int> cpu_affinity_cores_;
+    std::vector<int> cpu_affinity_cores_{4, 5};
     float kd_scale_parallel_roll_ = 1.0f;
     float kd_scale_parallel_pitch_ = 1.0f;
     float action_ema_alpha_ = 1.0f;
@@ -53,12 +61,10 @@ private:
     std::unique_ptr<flashmimic::FlashMimicControllerCore> controller_;
     flashmimic::TelemetryLogger telemetry_;
 
-    // ONNX Runtime (pre-allocated memory info & run options for deterministic low-latency CPU execution)
-    Ort::Env ort_env_{ORT_LOGGING_LEVEL_WARNING, "flashmimic_policy"};
-    Ort::SessionOptions ort_opts_;
-    Ort::MemoryInfo ort_mem_info_{Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault)};
+    // ONNX Runtime (process-wide shared Ort::Env & cached Ort::Session per unique model/options)
+    Ort::MemoryInfo ort_mem_info_{Ort::MemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeCPU)};
     Ort::RunOptions ort_run_opts_{nullptr};
-    std::unique_ptr<Ort::Session> ort_session_;
+    std::shared_ptr<Ort::Session> ort_session_;
     std::string input_name_ = "obs";
     std::string output_name_ = "actions";
 
@@ -70,6 +76,9 @@ private:
 
     std::mutex cmd_mtx_;
     std::array<float, flashmimic::kNumJoints> target_q_sdk_{};
+
+    std::mutex wake_mtx_;
+    std::condition_variable wake_cv_;
 };
 
 REGISTER_FSM(State_FlashMimic)

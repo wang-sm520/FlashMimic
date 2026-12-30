@@ -340,8 +340,8 @@ void test_preroll_and_fixstand_settle_helpers()
     require(!std::isfinite(tilt_rad_from_quat({std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f, 0.0f})),
             "NaN quat tilt must be non-finite");
 
-    // 2. Closed-loop pre-roll frame builder: smooth blend from startup pose -> clip frame 0,
-    //    upright pre-roll lookahead slots, and spliced clip lookahead slots.
+    // 2. Closed-loop pre-roll frame builder: feeds ONLY stationary upright zero-velocity root
+    //    across all 10 lookahead slots while cosine-blending joints -> frame 0 (zero clip leakage).
     const auto tmp = std::filesystem::temp_directory_path() / "flashmimic_preroll_test.bin";
     Fbm1Header hdr{};
     std::memcpy(hdr.magic, "FBM1", 4);
@@ -358,10 +358,13 @@ void test_preroll_and_fixstand_settle_helpers()
     for (size_t f = 0; f < 20; ++f) {
         float* row = payload.data() + f * kRecordFloats;
         for (size_t i = 0; i < kNumJoints; ++i) {
-            row[i] = 0.25f + 0.01f * static_cast<float>(f);           // q_ref_policy
+            row[i] = 0.25f + 0.01f * static_cast<float>(f);             // q_ref_policy
             row[kNumJoints + i] = 1.0f + 0.1f * static_cast<float>(f);  // dq_ref_policy
         }
-        row[2 * kNumJoints] = 1.0f;  // quat w
+        // Non-upright clip frame 0 root quat + non-zero dynamic goal_vec to verify zero leakage.
+        row[2 * kNumJoints + 0] = 0.9238795f;
+        row[2 * kNumJoints + 3] = 0.3826834f;
+        row[2 * kNumJoints + 4 + 7 * 73 + 0] = 2.5f;  // synthetic dynamic root velocity in frame0.goal_vec
     }
     {
         std::ofstream ofs(tmp, std::ios::binary);
@@ -379,17 +382,24 @@ void test_preroll_and_fixstand_settle_helpers()
     std::array<float, kGoalDim> pr_goal{};
     const DecoderParams dp{};
 
-    // Step 0 of 25: early lookahead offsets (<25) stay upright; far offsets (>=25) splice clip frames.
+    // Step 0 of 25: ALL 10 lookahead slots remain upright zero-velocity; far offsets (>=25) hold frame 0.
     const auto f_first = fill_closed_loop_preroll_frame(
         pack, dp.future_frame_offsets, q_start_pol, 0u, 25u, pr_q, zero_dq, pr_goal);
     require(f_first.q_ref_policy[0] > -0.15f && f_first.q_ref_policy[0] < 0.25f,
             "preroll step 0 blends between start and frame 0");
-    require(near(f_first.goal_vec[3], 1.0f) && near(f_first.goal_vec[6], 1.0f),
-            "early preroll lookahead slot stays upright");
-    // Offset index 7 is 26 -> 0 + 26 - 25 = clip frame 1 -> q_ref=0.26, scaled dq=0.1*1.1=0.11.
+    require(near(f_first.root_quat_ref_wxyz[0], 1.0f) && near(f_first.root_quat_ref_wxyz[3], 0.0f),
+            "preroll reference root quat stays upright identity");
+    for (size_t fi = 0; fi < 10; ++fi) {
+        const size_t base = fi * 73;
+        require(near(f_first.goal_vec[base + 0], 0.0f), "preroll lookahead has zero root vel");
+        require(near(f_first.goal_vec[base + 3], 1.0f) && near(f_first.goal_vec[base + 6], 1.0f),
+                "all preroll lookahead slots stay upright");
+        require(near(f_first.goal_vec[base + 44], 0.0f), "preroll lookahead has zero joint vel");
+    }
+    // Offset index 7 is 26 >= 25: must hold frame0.q_ref_policy (0.25), NOT splice clip frame 1 (0.26).
     const size_t slot7 = 7 * 73;
-    require(near(f_first.goal_vec[slot7 + 15], 0.26f, 1e-5f), "spliced clip lookahead q_ref");
-    require(near(f_first.goal_vec[slot7 + 44], 0.11f, 1e-5f), "spliced clip lookahead dq_ref*0.1");
+    require(near(f_first.goal_vec[slot7 + 15], 0.25f, 1e-5f),
+            "far preroll lookahead holds frame 0 pose without clip leakage");
 
     // Final preroll step (24 of 25): cosine weight == 1.0 -> exact frame 0 pose.
     const auto f_last = fill_closed_loop_preroll_frame(
@@ -422,6 +432,68 @@ void test_preroll_and_fixstand_settle_helpers()
     }
 }
 
+void test_realign_yaw_preserves_history_and_action()
+{
+    using namespace flashmimic;
+    DecoderParams params{};
+    params.enable_joint_limit_clamp = false;
+    params.enable_torque_guard = false;
+    FlashMimicControllerCore core(params);
+
+    std::array<float, kNumJoints> q_ref_pol{};
+    std::array<float, kNumJoints> dq_ref_pol{};
+    for (size_t i = 0; i < kNumJoints; ++i) {
+        q_ref_pol[i] = kDefaultJointPosSdk[kJointIdsMap[i]];
+    }
+    std::array<float, 4> pr_ref_q{1.0f, 0.0f, 0.0f, 0.0f};
+    std::array<float, kGoalDim> goal{};
+    MotionFrameView pr_frame{q_ref_pol.data(), dq_ref_pol.data(), pr_ref_q.data(), goal.data()};
+
+    std::array<float, 4> pelvis_q0{1.0f, 0.0f, 0.0f, 0.0f};
+    std::array<float, 3> ang_vel{0.05f, -0.02f, 0.01f};
+    std::array<float, kNumJoints> q_sdk = kDefaultJointPosSdk;
+    std::array<float, kNumJoints> dq_sdk{};
+    std::array<float, kActorObsDim> obs{};
+
+    core.reset(pelvis_q0, ang_vel, q_sdk, dq_sdk, pr_frame, obs);
+    std::array<float, kNumJoints> norm_act{};
+    norm_act.fill(0.35f);
+    const auto cmd = core.decode_action(norm_act, obs, q_sdk, dq_sdk);
+    require(cmd.finite_ok && !cmd.safety_fault, "preroll action decode succeeds");
+    const auto saved_last_act = core.last_physical_action_policy();
+
+    // Simulate robot yaw drift (+25 deg) during pre-roll and clip frame 0 starting at -40 deg yaw.
+    const float yaw_robot = 25.0f * static_cast<float>(kPiDouble) / 180.0f;
+    const float yaw_clip0 = -40.0f * static_cast<float>(kPiDouble) / 180.0f;
+    const std::array<float, 4> pelvis_q_drifted{std::cos(0.5f * yaw_robot), 0.0f, 0.0f, std::sin(0.5f * yaw_robot)};
+    const std::array<float, 4> clip0_ref_q{std::cos(0.5f * yaw_clip0), 0.0f, 0.0f, std::sin(0.5f * yaw_clip0)};
+    MotionFrameView clip0_frame{q_ref_pol.data(), dq_ref_pol.data(), clip0_ref_q.data(), goal.data()};
+
+    core.realign_yaw(pelvis_q_drifted, clip0_frame.root_quat_ref_wxyz);
+    // last_physical_action_policy_ must NOT be cleared by realign_yaw().
+    for (size_t i = 0; i < kNumJoints; ++i) {
+        require(near(core.last_physical_action_policy()[i], saved_last_act[i], 1e-6f),
+                "realign_yaw preserves last_physical_action_policy");
+    }
+
+    std::array<float, kActorObsDim> obs_clip0{};
+    core.build_observation(pelvis_q_drifted, ang_vel, q_sdk, dq_sdk, clip0_frame, obs_clip0);
+
+    // Newest root_rot6 (obs[930 + 9*6 : 990]) must be identity [1, 0, 0, 1, 0, 0] after realign_yaw().
+    const size_t newest_rot6_off = 930 + 9 * 6;
+    const std::array<float, 6> id_rot6{1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+    for (size_t k = 0; k < 6; ++k) {
+        require(near(obs_clip0[newest_rot6_off + k], id_rot6[k], 1e-4f),
+                "realign_yaw zeroes clip frame 0 relative yaw rot6");
+    }
+    // Newest action history (obs[610 + 9*29 : 900]) must carry forward saved_last_act (no zero reset).
+    const size_t newest_act_off = 610 + 9 * kNumJoints;
+    for (size_t i = 0; i < kNumJoints; ++i) {
+        require(near(obs_clip0[newest_act_off + i], saved_last_act[i], 1e-5f),
+                "realign_yaw preserves action history continuity");
+    }
+}
+
 }  // namespace
 
 int main()
@@ -433,6 +505,7 @@ int main()
     test_cosine_lead_in_peak_velocity();
     test_motion_pack_binary_io();
     test_preroll_and_fixstand_settle_helpers();
+    test_realign_yaw_preserves_history_and_action();
     std::cout << "[PASS] All FlashMimic C++17 controller core & motion pack checks succeeded.\n";
     return 0;
 }
